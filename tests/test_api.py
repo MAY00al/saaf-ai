@@ -233,3 +233,140 @@ def test_http_health_schema_cors_and_redaction(client, monkeypatch):
     monkeypatch.setattr(client.app.state.services.farms, "list_farms", fail)
     error = client.get(f"{BASE}/farms")
     assert error.status_code == 500 and "fake-secret" not in error.text
+
+
+def _auth(client, identifier, role, name="اسم تجريبي", organization=None):
+    body = {"name": name, "identifier": identifier, "password": "password-123", "role": role}
+    if organization:
+        body["organization"] = organization
+    response = client.post(f"{BASE}/auth/register", json=body)
+    assert response.status_code == 201, response.text
+    return {"Authorization": f"Bearer {response.json()['token']}"}
+
+
+REAL_FARM = {"region": "الأحساء", "lat": 25.37891, "lon": 49.58712, "area_ha": 4.5, "palm_count": 300}
+
+
+def test_accounts_login_and_roles(client):
+    farmer = _auth(client, "0500000001", "farmer")
+    assert client.post(f"{BASE}/auth/register", json={
+        "name": "اسم", "identifier": "0500000001", "password": "password-123", "role": "farmer"}).status_code == 409
+    assert client.get(f"{BASE}/auth/me").status_code == 401
+    assert client.get(f"{BASE}/auth/me", headers=farmer).json()["role"] == "farmer"
+    assert client.post(f"{BASE}/auth/login", json={"identifier": "0500000001", "password": "wrong-pass"}).status_code == 401
+    assert client.post(f"{BASE}/auth/login", json={"identifier": "0500000001", "password": "password-123"}).status_code == 200
+    assert client.get(f"{BASE}/collector/requests", headers=farmer).status_code == 403
+    assert client.post(f"{BASE}/my/farms", json=REAL_FARM).status_code == 401
+    assert client.post(f"{BASE}/auth/logout", headers=farmer).status_code == 204
+    assert client.get(f"{BASE}/auth/me", headers=farmer).status_code == 401
+
+
+def test_real_farm_ownership_privacy_and_label(client):
+    owner, other = _auth(client, "0500000002", "farmer"), _auth(client, "0500000003", "farmer")
+    collector = _auth(client, "0500000004", "collector", organization="مصنع فحم تجريبي")
+    farm = client.post(f"{BASE}/my/farms", json=REAL_FARM, headers=owner).json()
+    farm_id = farm["farm_id"]
+    assert farm["simulated"] is False and farm["provenance"]["data_kind"] == "owner_declared"
+    assert farm["est_residue_kg_per_year"] == 300 * 35 and farm["lat"] == 25.37891
+    assert client.post(f"{BASE}/farms", json={**{k: v for k, v in farm.items() if k != "provenance"}, "farm_id": "X1"}).status_code == 422
+    assert client.get(f"{BASE}/my/farms", headers=owner).json()[0]["farm_id"] == farm_id
+    assert client.get(f"{BASE}/my/farms", headers=other).json() == []
+    # coordinates are coarse for the public and a different farmer, exact for owner and collectors
+    assert client.get(f"{BASE}/farms/{farm_id}").json()["lat"] == 25.38
+    assert client.get(f"{BASE}/farms/{farm_id}", headers=other).json()["lon"] == 49.59
+    assert client.get(f"{BASE}/farms/{farm_id}", headers=owner).json()["lat"] == 25.37891
+    assert client.get(f"{BASE}/farms/{farm_id}", headers=collector).json()["lat"] == 25.37891
+    # only the owner may change it or request pickups for it
+    assert client.patch(f"{BASE}/farms/{farm_id}", json={"soil_ph": 7.5}).status_code == 401
+    assert client.patch(f"{BASE}/farms/{farm_id}", json={"soil_ph": 7.5}, headers=other).status_code == 403
+    assert client.patch(f"{BASE}/farms/{farm_id}", json={"soil_ph": 7.5}, headers=owner).status_code == 200
+    stats = client.get(f"{BASE}/farms/statistics").json()
+    assert stats["real_farm_count"] == 1 and stats["farm_count"] == 21
+    s = session(client)
+    body = {"farm_id": farm_id, "requested_quantity_kg": 200}
+    assert client.post(s + "/collections/propose", json=body, headers=other).status_code == 403
+    assert client.post(s + "/chat", json={"message": "أؤكد", "farm_id": farm_id}).status_code == 401
+    assert client.post(s + "/collections/propose", json=body, headers=owner).status_code == 200
+
+
+def test_collector_workflow_to_measured_impact(client):
+    owner = _auth(client, "0500000005", "farmer")
+    collector = _auth(client, "0500000006", "collector")
+    rival = _auth(client, "0500000007", "collector")
+    farm_id = client.post(f"{BASE}/my/farms", json=REAL_FARM, headers=owner).json()["farm_id"]
+    s = session(client)
+    proposal = client.post(s + "/collections/propose", json={"farm_id": farm_id, "requested_quantity_kg": 200},
+                           headers=owner).json()
+    saved = client.post(s + "/collections/confirm", headers=owner, json={
+        "confirmed": True, "draft": proposal["collection"]["draft"]}).json()["collection"]["request"]
+    rid = saved["request_id"]
+    assert saved["status"] == "confirmed" and saved["simulated"] is False
+    open_items = client.get(f"{BASE}/collector/requests", params={"status": "confirmed"}, headers=collector).json()
+    mine = next(i for i in open_items if i["request"]["request_id"] == rid)
+    assert mine["lat"] == 25.37891 and mine["farm_simulated"] is False
+    assert client.post(f"{BASE}/collector/requests/{rid}/complete", json={"weight_kg": 180}, headers=collector).status_code == 409
+    assert client.post(f"{BASE}/collector/requests/{rid}/accept", headers=owner).status_code == 403
+    assert client.post(f"{BASE}/collector/requests/{rid}/accept", headers=collector).json()["request"]["status"] == "accepted"
+    assert client.post(f"{BASE}/collector/requests/{rid}/accept", headers=rival).status_code == 409
+    assert client.post(f"{BASE}/collector/requests/{rid}/complete", json={"weight_kg": 180}, headers=rival).status_code == 409
+    done = client.post(f"{BASE}/collector/requests/{rid}/complete", json={"weight_kg": 180}, headers=collector).json()
+    assert done["request"]["status"] == "collected" and done["request"]["collected_weight_kg"] == 180
+    assert client.post(f"{BASE}/farms/{farm_id}/collections/{rid}/cancel", json={"confirmed": True},
+                       headers=owner).status_code == 409
+    metrics = client.get(f"{BASE}/impact").json()["metrics"]
+    assert metrics["real_farms"] == 1 and metrics["measured_collected_kg"] == 180
+    assert metrics["requests_by_status"]["collected"] == 1
+
+
+class FakeVision:
+    def __init__(self, reading=None, error=None):
+        self.reading, self.error, self.calls = reading, error, 0
+
+    def invoke(self, messages):
+        self.calls += 1
+        if self.error:
+            raise self.error
+        content = messages[0].content
+        assert content[1]["image_url"]["url"].startswith("data:image/")
+        return self.reading
+
+
+def _reading(**kw):
+    from saaf.collection.pile import PileReading
+    base = dict(pile_visible=True, reference_object="شخص واقف", length_m=3.0, width_m=2.0, height_m=1.5,
+                confidence="medium", note_ar="")
+    return PileReading(**{**base, **kw})
+
+
+def test_pile_estimate_ranges_and_refusals(client):
+    from saaf.collection.pile import PileEstimator
+    s, png = session(client), b"\x89PNG\r\n\x1a\n" + b"0" * 64
+    send = lambda: client.post(s + "/collections/estimate-pile", content=png, headers={"Content-Type": "image/png"})
+    client.app.state.pile = PileEstimator(FakeVision(_reading()))
+    body = send().json()  # 3*2*1.5*0.5 = 4.5 m3 -> 50..150 kg/m3 widened by medium confidence
+    assert body["status"] == "ok" and body["low_kg"] < body["suggested_kg"] < body["high_kg"]
+    assert 150 <= body["low_kg"] <= 175 and 880 <= body["high_kg"] <= 900
+    assert body["assumptions"]["sourced"] is False and "الوزن الفعلي" in body["message_ar"]
+    for reading in (_reading(pile_visible=False), _reading(confidence="low"), _reading(length_m=None),
+                    _reading(height_m=80.0)):
+        client.app.state.pile = PileEstimator(FakeVision(reading))
+        unclear = send().json()
+        assert unclear["status"] == "unclear" and unclear["suggested_kg"] is None
+
+
+def test_pile_endpoint_validation_and_failures(client):
+    from saaf.collection.pile import PileEstimator
+    s = session(client)
+    url, png = s + "/collections/estimate-pile", b"\x89PNG\r\n\x1a\n" + b"0" * 64
+    assert client.post(url, content=b"x", headers={"Content-Type": "text/plain"}).status_code == 415
+    assert client.post(url, content=b"", headers={"Content-Type": "image/png"}).status_code == 422
+    client.app.state.pile = PileEstimator(FakeVision(error=RuntimeError("secret-internal")))
+    failed = client.post(url, content=png, headers={"Content-Type": "image/png"})
+    assert failed.status_code == 502 and "secret" not in failed.text
+    limited = type("E", (Exception,), {"status_code": 429})()
+    client.app.state.pile = PileEstimator(FakeVision(error=limited))
+    assert client.post(url, content=png, headers={"Content-Type": "image/png"}).status_code == 429
+    client.app.state.pile = PileEstimator(FakeVision(_reading()))
+    for _ in range(10):
+        client.post(url, content=png, headers={"Content-Type": "image/png"})
+    assert client.post(url, content=png, headers={"Content-Type": "image/png"}).json()["error"]["code"] == "too_many_estimates"

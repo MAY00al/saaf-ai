@@ -102,14 +102,16 @@ class MonitoringAgent:
         count = len(accepted)
         estimated = count * RESIDUE_KG_PER_PALM_PER_YEAR
         observation = PalmObservation(
-            observation_id=observation_id, farm_id=profile.farm_id, image_sha256=digest,
+            observation_id=observation_id, farm_id=profile.farm_id, farm_simulated=profile.simulated,
+            image_sha256=digest,
             model_id=model_id, annotated_image=str(annotated), image_size=pixels.size,
             confidence_threshold=self.settings.confidence, detections=accepted,
             detected_count=count, estimated_annual_waste_kg=estimated, whole_farm_attested=whole_farm,
         )
         answer = (
             f"تنبؤ النموذج في الصورة: {count} نخلة. التقدير السنوي للنخيل المرصود: {estimated} كجم. "
-            "ملف المزرعة محاكًى. ربط الصورة بالملف يعتمد على اختيارك، والعدّ يخص الصورة فقط."
+            + ("ملف المزرعة محاكًى. " if profile.simulated else "بيانات المزرعة أدخلها مالكها. ")
+            + "ربط الصورة بالملف يعتمد على اختيارك، والعدّ يخص الصورة فقط."
         )
         if not whole_farm:
             return MonitoringResult(status="ok", answer_ar=answer, observation=observation)

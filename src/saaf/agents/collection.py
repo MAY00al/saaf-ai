@@ -15,7 +15,10 @@ _RIYADH = timezone(timedelta(hours=3))
 _LABEL = "محاكاة فقط. لا يترتب على الطلب استلام ميداني."
 _TRACKING = re.compile(r"متابعة|تتبع|حالة الطلب|طلباتي|طلبات الجمع|طلبات الاستلام")
 _CANCEL = re.compile(r"^(?:إلغاء|الغاء|ألغِ|ألغ|الغ)\s+(?:الطلب\s+)?", re.IGNORECASE)
+_LABEL_REAL = "طلب حقيقي بانتظار قبول جهة الجمع."
 _STATUS_AR = {"confirmed": "مؤكد في المحاكاة", "cancelled": "ملغى في المحاكاة"}
+_STATUS_AR_REAL = {"confirmed": "بانتظار الجامع", "accepted": "قبله جامع", "collected": "تم الجمع", "cancelled": "ملغى"}
+_STATUS_AR_SIM = {**_STATUS_AR, "accepted": "مقبول في المحاكاة", "collected": "مجمّع في المحاكاة"}
 
 
 def _next_pickup(now: datetime) -> date:
@@ -46,11 +49,14 @@ class CollectionAgent:
                 missing_information=("معرّف مزرعة مسجلة",),
             )
         annual = profile.est_residue_kg_per_year
+        simulated = profile.simulated
+        label = _LABEL if simulated else _LABEL_REAL
+        names = _STATUS_AR_SIM if simulated else _STATUS_AR_REAL
 
         def result(status, message, **fields):
             return CollectionResult(
-                status=status, answer_ar=f"{message} التقدير السنوي للمخلفات: {annual} كجم. {_LABEL}",
-                estimated_annual_residue_kg=annual, **fields,
+                status=status, answer_ar=f"{message} التقدير السنوي للمخلفات: {annual} كجم. {label}",
+                estimated_annual_residue_kg=annual, simulated=simulated, **fields,
             )
 
         if draft and draft.farm_id != profile.farm_id:
@@ -68,7 +74,7 @@ class CollectionAgent:
                               missing_information=("كمية الاستلام بالكيلوغرام",))
             request = self.requests.confirm(draft, now.astimezone(timezone.utc))
             return result(
-                "ok", f"الطلب {request.request_id}: {_STATUS_AR[request.status]} لكمية "
+                "ok", f"الطلب {request.request_id}: {names[request.status]} لكمية "
                 f"{request.requested_quantity_kg} كجم بتاريخ {request.pickup_date}.", request=request,
             )
 
@@ -87,7 +93,7 @@ class CollectionAgent:
             if request is None:
                 return result("not_found", "لم أجد هذا الطلب في المزرعة المحددة.", draft=draft)
             return result(
-                "ok", f"الطلب {request.request_id}: {_STATUS_AR[request.status]}، "
+                "ok", f"الطلب {request.request_id}: {names[request.status]}، "
                 f"{request.requested_quantity_kg} كجم، {request.pickup_date}.", request=request, draft=draft,
             )
         if _TRACKING.search(query):
@@ -95,7 +101,7 @@ class CollectionAgent:
                 return result("needs_input", "أرسل رقم طلب الجمع للمتابعة.", draft=draft,
                               missing_information=("رقم الطلب",))
             requests = tuple(self.requests.list(farm_id=profile.farm_id))
-            summary = "، ".join(f"{item.request_id} ({_STATUS_AR[item.status]})" for item in requests)
+            summary = "، ".join(f"{item.request_id} ({names[item.status]})" for item in requests)
             return result("ok", summary or "لا توجد طلبات لهذه المزرعة.", requests=requests, draft=draft)
 
         quantity = pickup_quantity(query, allow_bare=continuing)

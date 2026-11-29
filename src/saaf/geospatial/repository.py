@@ -30,7 +30,7 @@ class FarmGeography(BaseModel):
     farm_id: str
     simulated_profile: bool
     stored_location: Position
-    stored_location_origin: Literal["simulated"] = "simulated"
+    stored_location_origin: Literal["simulated", "owner_declared"] = "simulated"
     stored_area_ha: float
     registered_boundary: RegisteredBoundary | None = None
 
@@ -90,6 +90,7 @@ class GeographyRepository:
             )
         return FarmGeography(
             farm_id=farm_id, simulated_profile=bool(row["simulated"]),
+            stored_location_origin="simulated" if row["simulated"] else "owner_declared",
             stored_location=(row["lon"], row["lat"]), stored_area_ha=row["area_ha"],
             registered_boundary=boundary,
         )

@@ -5,7 +5,8 @@ from pydantic import BaseModel, ConfigDict, Field
 
 MAX_QUANTITY_KG = 2**63 - 1
 PickupQuantity = Annotated[int, Field(strict=True, gt=0, le=MAX_QUANTITY_KG)]
-RequestStatus = Literal["confirmed", "cancelled"]
+# confirmed = requested by the farmer and waiting; accepted = a collector committed; collected = weighed on site.
+RequestStatus = Literal["confirmed", "accepted", "collected", "cancelled"]
 
 
 class PickupDraft(BaseModel):
@@ -20,7 +21,11 @@ class CollectionRequest(PickupDraft):
     request_id: str
     status: RequestStatus
     created_at: datetime
-    simulated: Literal[True] = True
+    simulated: bool = True
+    collector_id: str | None = None
+    accepted_at: datetime | None = None
+    collected_at: datetime | None = None
+    collected_weight_kg: int | None = None
 
 
 class CollectionResult(BaseModel):
@@ -31,4 +36,4 @@ class CollectionResult(BaseModel):
     requests: tuple[CollectionRequest, ...] = ()
     estimated_annual_residue_kg: int | None = None
     missing_information: tuple[str, ...] = ()
-    simulated: Literal[True] = True
+    simulated: bool = True

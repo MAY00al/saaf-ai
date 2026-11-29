@@ -1,4 +1,4 @@
-import { House, User, ScanEye, MessageCircle, Truck, ChartColumn, Warehouse } from 'lucide-react';
+import { House, User, ScanEye, MessageCircle, Truck, ChartColumn, Warehouse, UserRound } from 'lucide-react';
 import { useAppStore } from '../store/useAppStore';
 
 const MAIN = [
@@ -9,6 +9,7 @@ const MAIN = [
   { key: 'impact', label: 'أثرك', icon: ChartColumn },
 ];
 const MORE = [
+  { key: 'account', label: 'حسابي', icon: UserRound },
   { key: 'profile', label: 'ملف المزرعة', icon: User },
   { key: 'operator', label: 'لوحة الجامع', icon: Warehouse },
 ];
@@ -27,7 +28,7 @@ export default function Sidebar({ screen, setScreen }: { screen: string; setScre
     >
       {farms.length === 0 && <option value="">{activeFarmId ?? '...'}</option>}
       {farms.map((f) => (
-        <option key={f.farm_id} value={f.farm_id}>{f.farm_id} · {f.region}</option>
+        <option key={f.farm_id} value={f.farm_id}>{f.farm_id} · {f.region}{f.simulated ? '' : ' · حقيقية'}</option>
       ))}
     </select>
   );
@@ -50,7 +51,7 @@ export default function Sidebar({ screen, setScreen }: { screen: string; setScre
         </nav>
         <div className="sidefoot">
           <label htmlFor="farm-select-d" style={{ fontWeight: 700, fontSize: 13, display: 'block', marginBottom: 6 }}>
-            المزرعة النشطة (محاكاة)
+            المزرعة النشطة
           </label>
           {farmSelect('farm-select-d')}
         </div>

@@ -1,4 +1,4 @@
-import { create } from 'zustand';
+﻿import { create } from 'zustand';
 import { persist } from 'zustand/middleware';
 
 export interface FarmProfile {
@@ -9,7 +9,11 @@ export interface FarmProfile {
 
 export type ToastKind = 'success' | 'error' | 'info';
 
+export interface AuthState { token: string; user: { user_id: string; name: string; role: 'farmer' | 'collector'; identifier: string; organization?: string | null } }
+
 interface AppState {
+  auth: AuthState | null;
+  setAuth: (a: AuthState | null) => void;
   sessionId: string | null;
   activeFarmId: string | null;
   profile: FarmProfile;
@@ -28,8 +32,8 @@ interface AppState {
 // تحويل سجل مزرعة من الخادم إلى بيانات الملف الشخصي المعروضة
 export function profileFromFarm(f: any): Partial<FarmProfile> {
   return {
-    owner: 'مستخدم تجريبي (Demo)',
-    name: `مزرعة محاكاة ${f.farm_id}`,
+    owner: f.simulated ? 'مستخدم تجريبي (Demo)' : 'مالك المزرعة',
+    name: f.simulated ? `مزرعة محاكاة ${f.farm_id}` : `مزرعتي ${f.farm_id}`,
     region: f.region,
     lat: String(f.lat),
     lon: String(f.lon),
@@ -44,6 +48,8 @@ export function profileFromFarm(f: any): Partial<FarmProfile> {
 export const useAppStore = create<AppState>()(
   persist(
     (set, get) => ({
+      auth: null,
+      setAuth: (auth) => set({ auth }),
       sessionId: null,
       activeFarmId: 'SIM-001',
       profile: {
@@ -78,7 +84,7 @@ export const useAppStore = create<AppState>()(
     }),
     {
       name: 'saaf-storage',
-      partialize: (state) => ({ activeFarmId: state.activeFarmId, profile: state.profile }),
+      partialize: (state) => ({ activeFarmId: state.activeFarmId, profile: state.profile, auth: state.auth }),
     }
   )
 );
