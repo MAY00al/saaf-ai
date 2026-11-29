@@ -28,8 +28,6 @@ class Farm(BaseModel):
 
     @model_validator(mode="after")
     def validate_estimate_and_origin(self) -> "Farm":
-        if not self.simulated:
-            raise ValueError("Phase 2 supports simulated farms only")
         if self.est_residue_kg_per_year != self.palm_count * RESIDUE_KG_PER_PALM_PER_YEAR:
             raise ValueError("est_residue_kg_per_year must equal palm_count × 35")
         return self
@@ -38,14 +36,14 @@ class Farm(BaseModel):
 class FarmProvenance(BaseModel):
     model_config = ConfigDict(frozen=True)
 
-    origin: Literal["seed_dataset", "edited_seed", "local_simulation"]
+    origin: Literal["seed_dataset", "edited_seed", "local_simulation", "user_registered"]
     seed_file: str | None
-    data_kind: Literal["simulated"] = "simulated"
+    data_kind: Literal["simulated", "owner_declared"] = "simulated"
     residue_kind: Literal["estimated"] = "estimated"
     residue_kg_per_palm_per_year: int = RESIDUE_KG_PER_PALM_PER_YEAR
     residue_source_id: Literal["NASSER2016"] = "NASSER2016"
     residue_record_id: Literal["ctx-02"] = "ctx-02"
-    palm_count_origin: Literal["simulation", "model_prediction"] = "simulation"
+    palm_count_origin: Literal["simulation", "owner_declared", "model_prediction"] = "simulation"
     palm_count_observation_id: str | None = None
 
 
@@ -61,4 +59,5 @@ class FarmStatistics(BaseModel):
     total_area_ha: float
     total_palm_count: int
     total_est_residue_kg_per_year: int
-    simulated: Literal[True] = True
+    real_farm_count: int = 0
+    simulated: bool = True

@@ -1,4 +1,4 @@
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useCallback } from 'react';
 import { createSession, getFarms } from './api/client';
 import { useAppStore, profileFromFarm } from './store/useAppStore';
 import Sidebar from './components/Sidebar';
@@ -10,18 +10,19 @@ import Advisor from './pages/Advisor';
 import Collect from './pages/Collect';
 import Impact from './pages/Impact';
 import Operator from './pages/Operator';
+import Account from './pages/Account';
 
 export default function App() {
   const [screen, setScreen] = useState('home');
   const { setSession, setProfile, setFarms, setFarm, activeFarmId } = useAppStore();
 
-  useEffect(() => {
-    // 1. إنشاء الجلسة
+  const [offline, setOffline] = useState(false);
+
+  const boot = useCallback(() => {
+    setOffline(false);
     createSession()
       .then((data) => setSession(data.session_id))
-      .catch((err) => console.error("فشل الاتصال بالخادم:", err));
-
-    // 2. جلب المزارع وتجهيز ملف المزرعة النشطة (بيانات محاكاة)
+      .catch(() => setOffline(true));
     getFarms()
       .then((farms) => {
         setFarms(farms);
@@ -32,8 +33,10 @@ export default function App() {
           setProfile(profileFromFarm(farm));
         }
       })
-      .catch((err) => console.error("فشل جلب المزارع:", err));
+      .catch(() => setOffline(true));
   }, [setSession, setProfile, setFarms, setFarm]);
+
+  useEffect(() => { boot(); }, [boot]);
 
   const renderScreen = () => {
     switch (screen) {
@@ -44,6 +47,7 @@ export default function App() {
       case 'collect': return <Collect setScreen={setScreen} />;
       case 'impact': return <Impact />;
       case 'operator': return <Operator />;
+      case 'account': return <Account setScreen={setScreen} />;
       default: return <Home setScreen={setScreen} />;
     }
   };
@@ -61,12 +65,18 @@ export default function App() {
           </defs>
           <rect width="100%" height="10" fill="url(#sadu)" />
         </svg>
+        {offline && (
+          <div role="alert" style={{ background: '#FDECEC', color: '#8E1C1C', padding: '12px 20px', display: 'flex', gap: 12, alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap' }}>
+            <span>تعذّر الاتصال بالخادم. تأكد أنه شغّال ثم أعد المحاولة.</span>
+            <button className="btn2" style={{ minHeight: 36 }} onClick={boot}>إعادة المحاولة</button>
+          </div>
+        )}
         {/* key: عند تغيير المزرعة النشطة تُعاد تهيئة الصفحة لتعرض بياناتها */}
         <main className="content" key={`${screen}-${activeFarmId}`}>{renderScreen()}</main>
 
         {/* شريط سفلي يوضح أن البيانات محاكاة */}
-        <div style={{ maxWidth: 1080, margin: '0 auto', padding: '0 32px 28px', fontSize: 13.5, color: '#55615A', display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-          <span>فريق جُمّار · هاكاثون agentX. جميع بيانات المزرعة المعروضة هي <b>بيانات محاكاة تجريبية</b>.</span>
+        <div className="foot-note" style={{ maxWidth: 1080, margin: '0 auto', padding: '0 32px 28px', fontSize: 13.5, color: '#55615A', display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+          <span>فريق جُمّار · هاكاثون agentX. المزارع المعلّمة «حقيقية» أرقامها من إدخال أصحابها، وبقية المزارع <b>بيانات محاكاة تجريبية</b>.</span>
           <span style={{ fontSize: 12 }}>الأبحاث المذكورة مصادر حقيقية.</span>
         </div>
       </div>

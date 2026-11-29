@@ -94,8 +94,8 @@ def test_impact_uses_registered_farms_and_only_confirmed_demo_quantities(service
     assert totals.palm_trees == sum(row["palm_count"] for row in seeded)
     assert totals.estimated_annual_waste_kg == sum(row["est_residue_kg_per_year"] for row in seeded)
     assert totals.confirmed_requested_quantity_kg == 350
-    assert totals.requests_by_status.model_dump() == {"confirmed": 2, "cancelled": 1}
-    assert totals.requests_by_region_and_status["القصيم"].model_dump() == {"confirmed": 1, "cancelled": 1}
+    assert totals.requests_by_status.model_dump() == {"confirmed": 2, "accepted": 0, "collected": 0, "cancelled": 1}
+    assert totals.requests_by_region_and_status["القصيم"].model_dump() == {"confirmed": 1, "accepted": 0, "collected": 0, "cancelled": 1}
     regional = ImpactAgent(farms, requests).estimate_impact("كم الكمية المؤكدة في القصيم؟")
     assert regional.metrics.confirmed_requested_quantity_kg == 100
     assert regional.metrics.registered_farms == 10

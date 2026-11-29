@@ -38,7 +38,7 @@ class CountReview(BaseModel):
 class PalmObservation(BaseModel):
     observation_id: str
     farm_id: str
-    farm_simulated: Literal[True] = True
+    farm_simulated: bool = True
     count_origin: Literal["model_prediction"] = "model_prediction"
     image_sha256: str
     model_id: str

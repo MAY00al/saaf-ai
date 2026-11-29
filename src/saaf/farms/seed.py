@@ -24,6 +24,8 @@ class FarmDataset(BaseModel):
             missing = [name for name, value in farm.model_dump().items() if value is None]
             if missing:
                 raise ValueError(f"{farm.farm_id}: missing fixture values: {', '.join(missing)}")
+            if not farm.simulated:
+                raise ValueError(f"{farm.farm_id}: seed fixtures support simulated farms only")
             seen.add(farm.farm_id)
         return self
 

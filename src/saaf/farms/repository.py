@@ -23,10 +23,10 @@ CREATE TABLE IF NOT EXISTS farms (
     irrigation_system TEXT,
     irrigation_water_saline INTEGER CHECK (irrigation_water_saline IN (0, 1)),
     current_disposal TEXT,
-    simulated INTEGER NOT NULL CHECK (simulated = 1),
-    origin TEXT NOT NULL CHECK (origin IN ('seed_dataset', 'edited_seed', 'local_simulation')),
+    simulated INTEGER NOT NULL CHECK (simulated IN (0, 1)),
+    origin TEXT NOT NULL CHECK (origin IN ('seed_dataset', 'edited_seed', 'local_simulation', 'user_registered')),
     seed_file TEXT,
-    CHECK ((origin = 'local_simulation') = (seed_file IS NULL))
+    CHECK ((origin IN ('local_simulation', 'user_registered')) = (seed_file IS NULL))
 );
 CREATE INDEX IF NOT EXISTS farms_region_idx ON farms (region);
 CREATE TABLE IF NOT EXISTS farm_palm_observations (
@@ -72,11 +72,33 @@ def _profile(row: sqlite3.Row) -> FarmProfile:
     if data["irrigation_water_saline"] is not None:
         data["irrigation_water_saline"] = bool(data["irrigation_water_saline"])
     observation_id = row["palm_observation_id"]
+    simulated = data["simulated"]
     return FarmProfile(**data, provenance=FarmProvenance(
         origin=row["origin"], seed_file=row["seed_file"],
-        palm_count_origin="model_prediction" if observation_id else "simulation",
+        data_kind="simulated" if simulated else "owner_declared",
+        palm_count_origin=(
+            "model_prediction" if observation_id else "simulation" if simulated else "owner_declared"
+        ),
         palm_count_observation_id=observation_id,
     ))
+
+
+def _migrate_legacy_farms(connection: sqlite3.Connection) -> None:
+    """Rebuild a pre-MVP farms table whose CHECKs only allowed simulated rows."""
+    row = connection.execute("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'farms'").fetchone()
+    if row is None or "simulated = 1" not in row[0]:
+        return
+    columns = ", ".join(_STORED_FIELDS)
+    connection.execute("PRAGMA foreign_keys = OFF")
+    try:
+        connection.executescript(
+            "BEGIN;"
+            + _SCHEMA.split("CREATE INDEX")[0].replace("TABLE IF NOT EXISTS farms", "TABLE farms_new")
+            + f"INSERT INTO farms_new ({columns}) SELECT {columns} FROM farms;"
+            "DROP TABLE farms; ALTER TABLE farms_new RENAME TO farms; COMMIT;"
+        )
+    finally:
+        connection.execute("PRAGMA foreign_keys = ON")
 
 
 class FarmRepository:
@@ -84,6 +106,7 @@ class FarmRepository:
         self.path = Path(path if path is not None else os.getenv("SAAF_SQLITE_PATH") or "var/saaf.sqlite3")
         self.path.parent.mkdir(parents=True, exist_ok=True)
         with closing(self._connect()) as connection:
+            _migrate_legacy_farms(connection)
             connection.executescript(_SCHEMA)
 
     def _connect(self) -> sqlite3.Connection:
@@ -103,19 +126,18 @@ class FarmRepository:
             cursor = connection.executemany(_INSERT + " ON CONFLICT(farm_id) DO NOTHING", rows)
             return cursor.rowcount
 
-    def create_farm(self, farm: Farm) -> FarmProfile:
+    def create_farm(self, farm: Farm, *, origin: str | None = None) -> FarmProfile:
         data = farm.model_dump(include=set(_FARM_FIELDS))
         farm = Farm.model_validate(data)
+        origin = origin or ("local_simulation" if farm.simulated else "user_registered")
         with closing(self._connect()) as connection, connection:
             cursor = connection.execute(
                 _INSERT + " ON CONFLICT(farm_id) DO NOTHING",
-                dict(data, origin="local_simulation", seed_file=None),
+                dict(data, origin=origin, seed_file=None),
             )
             if cursor.rowcount == 0:
                 raise FarmAlreadyExists(f"farm already exists: {farm.farm_id}")
-        return FarmProfile(
-            **data, provenance=FarmProvenance(origin="local_simulation", seed_file=None),
-        )
+        return self.get_farm(farm.farm_id)
 
     def get_farm(self, farm_id: str | None) -> FarmProfile | None:
         if not farm_id or not farm_id.strip():
@@ -143,7 +165,7 @@ class FarmRepository:
             if data == original:
                 return current
             seed_file = current.provenance.seed_file
-            origin = "edited_seed" if seed_file is not None else "local_simulation"
+            origin = "edited_seed" if seed_file is not None else row["origin"]
             connection.execute(_UPDATE, dict(data, origin=origin, seed_file=seed_file))
             row = connection.execute(_SELECT + " WHERE farm_id = ?", (farm_id,)).fetchone()
         return _profile(row)
@@ -170,6 +192,8 @@ class FarmRepository:
             total_area_ha=sum((farm.area_ha for farm in farms), 0.0),
             total_palm_count=sum(farm.palm_count for farm in farms),
             total_est_residue_kg_per_year=sum(farm.est_residue_kg_per_year for farm in farms),
+            real_farm_count=sum(not farm.simulated for farm in farms),
+            simulated=all(farm.simulated for farm in farms),
         )
 
 

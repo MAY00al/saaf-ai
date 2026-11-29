@@ -1,13 +1,14 @@
 """FastAPI entry point for the SAAF local MVP."""
 
 import os
+import time
 import sqlite3
 from contextlib import asynccontextmanager
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Annotated
-from uuid import UUID
+from uuid import UUID, uuid4
 
 from fastapi import APIRouter, FastAPI, HTTPException, Query, Request, Response
 from fastapi.concurrency import run_in_threadpool
@@ -16,10 +17,14 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
+from saaf.accounts import AccountExists, AccountRepository, User
+from saaf.accounts.repository import Locked
 from saaf.agents.impact import ImpactResult
 from saaf.agents.tools import FarmId
 from saaf.collection.models import CollectionRequest
-from saaf.collection.repository import CollectionRepository
+from saaf.collection.pile import PileEstimator
+from saaf.collection.repository import CollectionRepository, CollectionStateError
+from saaf.farms.models import RESIDUE_KG_PER_PALM_PER_YEAR
 from saaf.farms import Farm, FarmAlreadyExists, FarmProfile, FarmRepository, FarmStatistics
 from saaf.geospatial.geometry import FarmBoundaryInput, GeoPolygon
 from saaf.geospatial.repository import FarmGeography, FarmMissing, GeographyRepository
@@ -28,6 +33,7 @@ from saaf.geospatial.service import FarmWasteEstimate, GeoMonitoring, Vegetation
 from saaf.orchestration.contracts import ImpactPort, OrchestrationResponse
 from saaf.orchestration.graph import Orchestrator
 from saaf.orchestration.runtime import build_orchestrator
+from saaf.providers import RATE_LIMIT_AR, is_rate_limited
 from saaf.providers import load_environment
 
 from .models import (
@@ -35,10 +41,14 @@ from .models import (
     AreaResult, FarmPatch, Health, ImpactInput, ObservationId, PickupConfirmation, PickupInput,
     Region, SessionInfo,
 )
+from .auth_models import (
+    AuthResult, CollectorRequest, LoginInput, RealFarmInput, RegisterInput, WeighInput,
+)
 from .sessions import Session, SessionCapacity, SessionMissing, Sessions
 
 PREFIX = "/api/v1"
 MAX_IMAGE_BYTES = 40 * 1024 * 1024
+PILE_MAX_BYTES = 12 * 1024 * 1024
 IMAGE_TYPES = {"image/jpeg": ".jpg", "image/png": ".png"}
 
 
@@ -91,6 +101,49 @@ def _farm(request: Request, farm_id: str) -> FarmProfile:
     return farm
 
 
+def _accounts(request: Request) -> AccountRepository:
+    return request.app.state.accounts
+
+
+def _current_user(request: Request) -> User | None:
+    header = request.headers.get("authorization", "")
+    scheme, _, token = header.partition(" ")
+    if scheme.lower() != "bearer" or not token.strip():
+        return None
+    return _accounts(request).user_for_token(token.strip())
+
+
+def _require_user(request: Request, role: str | None = None) -> User:
+    user = _current_user(request)
+    if user is None:
+        _fail(401, "auth_required", "سجّل الدخول للمتابعة.")
+    if role is not None and user.role != role:
+        _fail(403, "wrong_role", "هذا الإجراء غير متاح لنوع حسابك.")
+    return user
+
+
+def _guard(request: Request, farm_id: str | None) -> None:
+    """Simulated demo farms stay open; owner-declared farms accept changes only from their owner."""
+    if not farm_id:
+        return
+    farm = _services(request).farms.get_farm(farm_id)
+    if farm is None or farm.simulated:
+        return
+    user = _require_user(request)
+    if _accounts(request).owner_of(farm_id) != user.user_id:
+        _fail(403, "not_farm_owner", "هذه المزرعة تخص حساباً آخر.")
+
+
+def _public_farm(request: Request, farm: FarmProfile) -> FarmProfile:
+    """Owner-declared coordinates are private: others see ~1 km precision, collectors and the owner see exact."""
+    if farm.simulated:
+        return farm
+    user = _current_user(request)
+    if user is not None and (user.role == "collector" or _accounts(request).owner_of(farm.farm_id) == user.user_id):
+        return farm
+    return farm.model_copy(update={"lat": round(farm.lat, 2), "lon": round(farm.lon, 2)})
+
+
 def create_app(
     services: Services | None = None, *, cors_origins: list[str] | None = None,
     session_ttl_seconds: int | None = None,
@@ -99,7 +152,7 @@ def create_app(
     load_environment()
     origins = cors_origins if cors_origins is not None else [
         value.strip() for value in os.getenv(
-            "SAAF_CORS_ORIGINS", "http://localhost:5173,http://127.0.0.1:5173",
+            "SAAF_CORS_ORIGINS", "http://localhost:5173,http://127.0.0.1:5173,capacitor://localhost",
         ).split(",") if value.strip()
     ]
     if "*" in origins:
@@ -116,6 +169,9 @@ def create_app(
             application.state.files = Path(temp).resolve()
             application.state.sessions = Sessions(ttl)
             farms = services.farms if services is not None else FarmRepository()
+            application.state.accounts = AccountRepository(farms)
+            application.state.pile = PileEstimator()
+            application.state.pile_calls = {}
             geography = GeoMonitoring(GeographyRepository(farms), satellite_provider)
             application.state.geospatial = geography
             if services is None:
@@ -143,7 +199,7 @@ def create_app(
 
     app.add_middleware(
         CORSMiddleware, allow_origins=origins, allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE"],
-        allow_headers=["Content-Type"], allow_credentials=False,
+        allow_headers=["Content-Type", "Authorization"], allow_credentials=False,
     )
 
     @app.exception_handler(RequestValidationError)
@@ -205,12 +261,13 @@ def create_app(
 
     @router.post("/sessions/{session_id}/chat", response_model=ChatResponse, tags=["Chat"])
     def chat(request: Request, session_id: UUID, body: ChatInput):
+        _guard(request, body.farm_id)
         with request.app.state.sessions.use(session_id) as session:
             return _turn(request, session, body.message, farm_id=body.farm_id)
 
     @router.get("/farms", response_model=list[FarmProfile], tags=["Farms"])
     def list_farms(request: Request, region: Region | None = None):
-        return _services(request).farms.list_farms(region=region)
+        return [_public_farm(request, farm) for farm in _services(request).farms.list_farms(region=region)]
 
     @router.get("/farms/statistics", response_model=FarmStatistics, tags=["Farms"])
     def farm_statistics(request: Request, region: Region | None = None):
@@ -218,6 +275,8 @@ def create_app(
 
     @router.post("/farms", status_code=201, response_model=FarmProfile, tags=["Farms"])
     def create_farm(request: Request, body: Farm):
+        if not body.simulated:
+            _fail(422, "use_account_route", "سجّل مزرعتك الحقيقية من حسابك عبر /my/farms.")
         try:
             return _services(request).farms.create_farm(body)
         except FarmAlreadyExists:
@@ -225,10 +284,11 @@ def create_app(
 
     @router.get("/farms/{farm_id}", response_model=FarmProfile, tags=["Farms"])
     def get_farm(request: Request, farm_id: FarmId):
-        return _farm(request, farm_id)
+        return _public_farm(request, _farm(request, farm_id))
 
     @router.patch("/farms/{farm_id}", response_model=FarmProfile, tags=["Farms"])
     def update_farm(request: Request, farm_id: FarmId, body: FarmPatch):
+        _guard(request, farm_id)
         farm = _services(request).farms.update_farm(farm_id, **body.model_dump(exclude_unset=True))
         if farm is None:
             _fail(404, "farm_not_found", "تعذّر العثور على المزرعة.")
@@ -236,6 +296,7 @@ def create_app(
 
     @router.delete("/farms/{farm_id}", status_code=204, tags=["Farms"])
     def delete_farm(request: Request, farm_id: FarmId):
+        _guard(request, farm_id)
         try:
             deleted = _services(request).farms.delete_farm(farm_id)
         except sqlite3.IntegrityError:
@@ -250,6 +311,7 @@ def create_app(
 
     @router.put("/farms/{farm_id}/boundary", response_model=FarmGeography, tags=["Geography"])
     def register_boundary(request: Request, farm_id: FarmId, body: FarmBoundaryInput):
+        _guard(request, farm_id)
         return request.app.state.geospatial.geography.register(farm_id, body)
 
     @router.get("/farms/{farm_id}/boundary", response_model=FarmGeography, tags=["Geography"])
@@ -278,11 +340,13 @@ def create_app(
 
     @router.post("/sessions/{session_id}/collections/propose", response_model=ChatResponse, tags=["Collection"])
     def propose_collection(request: Request, session_id: UUID, body: PickupInput):
+        _guard(request, body.farm_id)
         with request.app.state.sessions.use(session_id) as session:
             return _turn(request, session, f"جمع المخلفات {body.requested_quantity_kg} كجم", farm_id=body.farm_id)
 
     @router.post("/sessions/{session_id}/collections/confirm", response_model=ChatResponse, tags=["Collection"])
     def confirm_collection(request: Request, session_id: UUID, body: PickupConfirmation):
+        _guard(request, body.draft.farm_id)
         with request.app.state.sessions.use(session_id) as session:
             if session.context.pickup_draft != body.draft:
                 _fail(409, "draft_mismatch", "المسودة لم تعد معلّقة في هذه الجلسة.")
@@ -303,7 +367,11 @@ def create_app(
     @router.post("/farms/{farm_id}/collections/{request_id}/cancel",
                  response_model=CollectionRequest, tags=["Collection"])
     def cancel_collection(request: Request, farm_id: FarmId, request_id: CollectionId, body: Confirmation):
-        item = _services(request).collections.cancel(request_id, farm_id=farm_id)
+        _guard(request, farm_id)
+        try:
+            item = _services(request).collections.cancel(request_id, farm_id=farm_id)
+        except CollectionStateError:
+            _fail(409, "already_collected", "لا يمكن إلغاء طلب تم جمعه.")
         if item is None:
             _fail(404, "collection_not_found", "طلب الجمع غير موجود لهذه المزرعة.")
         return item
@@ -316,6 +384,44 @@ def create_app(
     def assess_impact(request: Request, body: ImpactInput):
         return _services(request).impact.estimate_impact(body.message, region=body.region)
 
+    PILE_CALLS_PER_HOUR = 10
+
+    @router.post(
+        "/sessions/{session_id}/collections/estimate-pile", tags=["Collections"],
+        responses={413: {"model": ErrorResponse}, 415: {"model": ErrorResponse}, 429: {"model": ErrorResponse}},
+        openapi_extra={"requestBody": {"required": True, "content": {
+            mime: {"schema": {"type": "string", "format": "binary"}} for mime in IMAGE_TYPES
+        }}},
+    )
+    async def estimate_pile(request: Request, session_id: UUID):
+        mime = request.headers.get("content-type", "").split(";", 1)[0].strip().lower()
+        if mime not in IMAGE_TYPES:
+            _fail(415, "unsupported_image_type", "أرسل صورة JPEG أو PNG.")
+        with request.app.state.sessions.use(session_id):  # 404 for an unknown or expired session
+            pass
+        now = time.monotonic()
+        calls = [t for t in request.app.state.pile_calls.get(session_id, []) if now - t < 3600]
+        if len(calls) >= PILE_CALLS_PER_HOUR:
+            _fail(429, "too_many_estimates", "وصلت الحد الأقصى لتقدير الصور في الساعة. أدخل الكمية يدوياً.")
+        chunks, size = [], 0
+        async for chunk in request.stream():
+            size += len(chunk)
+            if size > PILE_MAX_BYTES:
+                _fail(413, "image_too_large", "حجم الصورة يتجاوز الحد المسموح.")
+            chunks.append(chunk)
+        if not size:
+            _fail(422, "missing_image", "أرفق صورة الكومة.")
+        request.app.state.pile_calls[session_id] = [*calls, now]
+        try:
+            result = await run_in_threadpool(request.app.state.pile.estimate, b"".join(chunks), mime)
+        except ValueError:
+            _fail(503, "ai_unavailable", "خدمة الذكاء الاصطناعي غير متاحة حالياً. أدخل الكمية يدوياً.")
+        except Exception as error:  # provider failure: never leak internals
+            if is_rate_limited(error):
+                _fail(429, "ai_rate_limited", RATE_LIMIT_AR)
+            _fail(502, "ai_failed", "تعذّر تحليل الصورة. أدخل الكمية يدوياً.")
+        return asdict(result)
+
     @router.post(
         "/sessions/{session_id}/monitoring/detect", response_model=ChatResponse, tags=["Monitoring"],
         responses={413: {"model": ErrorResponse}, 415: {"model": ErrorResponse}},
@@ -324,6 +430,7 @@ def create_app(
         }}},
     )
     async def detect(request: Request, session_id: UUID, farm_id: FarmId, whole_farm: bool = False):
+        _guard(request, farm_id)
         mime = request.headers.get("content-type", "").split(";", 1)[0].strip().lower()
         if mime not in IMAGE_TYPES:
             _fail(415, "unsupported_image_type", "أرسل صورة JPEG أو PNG.")
@@ -352,6 +459,7 @@ def create_app(
             review = session.context.count_review
             if review is None or review.observation_id != body.observation_id:
                 _fail(409, "review_mismatch", "لم يعد رصد العدد معلّقاً في هذه الجلسة.")
+            _guard(request, review.farm_id)
             return _turn(request, session, "أؤكد تحديث العدد", farm_id=review.farm_id)
 
     @router.get(
@@ -364,6 +472,92 @@ def create_app(
             if path is None or not path.is_file():
                 _fail(404, "image_not_found", "الصورة المعلّمة غير متاحة لهذه الجلسة.")
             return Response(path.read_bytes(), media_type="image/png", headers={"Cache-Control": "no-store"})
+
+    # ---- accounts -------------------------------------------------------
+    @router.post("/auth/register", status_code=201, response_model=AuthResult, tags=["Accounts"])
+    def register(request: Request, body: RegisterInput):
+        accounts = _accounts(request)
+        try:
+            user = accounts.register(name=body.name, identifier=body.identifier, password=body.password,
+                                     role=body.role, organization=body.organization)
+        except AccountExists:
+            _fail(409, "account_exists", "هذا الحساب مسجّل مسبقاً، سجّل الدخول.")
+        return AuthResult(token=accounts.issue_token(user.user_id), user=user)
+
+    @router.post("/auth/login", response_model=AuthResult, tags=["Accounts"])
+    def login(request: Request, body: LoginInput):
+        accounts = _accounts(request)
+        try:
+            user = accounts.authenticate(body.identifier, body.password)
+        except Locked:
+            _fail(429, "too_many_attempts", "محاولات كثيرة. حاول بعد خمس دقائق.")
+        if user is None:
+            _fail(401, "bad_credentials", "بيانات الدخول غير صحيحة.")
+        return AuthResult(token=accounts.issue_token(user.user_id), user=user)
+
+    @router.get("/auth/me", response_model=User, tags=["Accounts"])
+    def me(request: Request):
+        return _require_user(request)
+
+    @router.post("/auth/logout", status_code=204, tags=["Accounts"])
+    def logout(request: Request):
+        _require_user(request)
+        _accounts(request).revoke(request.headers["authorization"].split(" ", 1)[1].strip())
+        return Response(status_code=204)
+
+    @router.get("/my/farms", response_model=list[FarmProfile], tags=["Accounts"])
+    def my_farms(request: Request):
+        user = _require_user(request, "farmer")
+        farms = _services(request).farms
+        return [f for f in (farms.get_farm(i) for i in _accounts(request).farm_ids_of(user.user_id)) if f]
+
+    @router.post("/my/farms", status_code=201, response_model=FarmProfile, tags=["Accounts"])
+    def register_my_farm(request: Request, body: RealFarmInput):
+        user = _require_user(request, "farmer")
+        farm = Farm(
+            farm_id=f"FARM-{uuid4().hex[:10].upper()}", **body.model_dump(),
+            est_residue_kg_per_year=body.palm_count * RESIDUE_KG_PER_PALM_PER_YEAR, simulated=False,
+        )
+        created = _services(request).farms.create_farm(farm)
+        _accounts(request).set_owner(created.farm_id, user.user_id)
+        return created
+
+    # ---- collector workflow --------------------------------------------
+    def _collector_view(request: Request, item) -> CollectorRequest:
+        farm = _farm(request, item.farm_id)
+        return CollectorRequest(request=item, region=farm.region, lat=farm.lat, lon=farm.lon,
+                                farm_simulated=farm.simulated)
+
+    @router.get("/collector/requests", response_model=list[CollectorRequest], tags=["Collector"])
+    def collector_requests(request: Request, status: str | None = None, mine: bool = False):
+        user = _require_user(request, "collector")
+        if status not in (None, "confirmed", "accepted", "collected", "cancelled"):
+            _fail(422, "invalid_request", "حالة الطلب غير صحيحة.")
+        items = _services(request).collections.list(status=status)
+        if mine:
+            items = [i for i in items if i.collector_id == user.user_id]
+        return [_collector_view(request, i) for i in items]
+
+    def _transition(request: Request, request_id: str, action):
+        try:
+            item = action()
+        except CollectionStateError:
+            _fail(409, "invalid_state", "حالة الطلب لا تسمح بهذا الإجراء.")
+        if item is None:
+            _fail(404, "collection_not_found", "طلب الجمع غير موجود.")
+        return _collector_view(request, item)
+
+    @router.post("/collector/requests/{request_id}/accept", response_model=CollectorRequest, tags=["Collector"])
+    def accept_request(request: Request, request_id: CollectionId):
+        user = _require_user(request, "collector")
+        return _transition(request, request_id,
+                           lambda: _services(request).collections.accept(request_id, user.user_id))
+
+    @router.post("/collector/requests/{request_id}/complete", response_model=CollectorRequest, tags=["Collector"])
+    def complete_request(request: Request, request_id: CollectionId, body: WeighInput):
+        user = _require_user(request, "collector")
+        return _transition(request, request_id,
+                           lambda: _services(request).collections.complete(request_id, user.user_id, body.weight_kg))
 
     app.include_router(router)
     return app

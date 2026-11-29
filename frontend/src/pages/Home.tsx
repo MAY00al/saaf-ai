@@ -15,7 +15,8 @@ export default function Home({ setScreen }: { setScreen: (s: string) => void }) 
   const [stats, setStats] = useState<any>(null);
   const [impact, setImpact] = useState<any>(null);
 
-  const { profile } = useAppStore();
+  const { profile, auth, farms, activeFarmId } = useAppStore();
+  const isSim = farms.find((f) => f.farm_id === activeFarmId)?.simulated !== false;
   const palms = parseInt(profile.palms) || 0;
   const waste = ((palms * 35) / 1000).toFixed(2);
 
@@ -26,6 +27,12 @@ export default function Home({ setScreen }: { setScreen: (s: string) => void }) 
 
   return (
     <section style={{ display: 'flex', flexDirection: 'column', gap: 20 }}>
+      {!auth && (
+        <div className="note" style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 12, flexWrap: 'wrap' }}>
+          <span>تتصفح الآن بمزارع تجريبية. سجّل مزرعتك الحقيقية أو حساب جهة جمع.</span>
+          <button className="btn2" style={{ minHeight: 40 }} onClick={() => setScreen('account')}>حسابي</button>
+        </div>
+      )}
       {/* بطاقة المزرعة */}
       <div className="hero">
         <PalmFrond className="frond-bg" size={210} color="currentColor" />
@@ -33,7 +40,7 @@ export default function Home({ setScreen }: { setScreen: (s: string) => void }) 
           <MapPin size={16} /> {profile.region} · {profile.soil} · pH {profile.ph}
         </div>
         <h1 style={{ margin: '6px 0 2px', fontWeight: 800, fontSize: 30, lineHeight: 1.35 }}>{profile.name}</h1>
-        <div style={{ color: '#E6F2EC', fontSize: 14.5 }}>مزرعة محاكاة · بيانات تجريبية</div>
+        <div style={{ color: '#E6F2EC', fontSize: 14.5 }}>{isSim ? 'مزرعة محاكاة · بيانات تجريبية' : 'مزرعتك الحقيقية · الأرقام من إدخالك'}</div>
 
         <div style={{ display: 'flex', flexWrap: 'wrap', gap: 12, marginTop: 18 }}>
           <div className="hero-stat">

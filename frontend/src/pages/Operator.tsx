@@ -2,18 +2,23 @@ import { useEffect, useMemo, useState } from 'react';
 import { MapContainer, TileLayer, CircleMarker, Popup } from 'react-leaflet';
 import 'leaflet/dist/leaflet.css';
 import { getFarms, getFarmCollections } from '../api/client';
+import { Warehouse } from 'lucide-react';
+import CollectorTasks from '../components/CollectorTasks';
+import { useAppStore } from '../store/useAppStore';
 
 interface RegionRow {
   region: string; farms: number; palms: number; wasteKg: number; requestedKg: number; requests: number;
 }
 
-const STATUS_AR: Record<string, string> = { confirmed: 'مؤكد', cancelled: 'ملغى' };
+const STATUS_AR: Record<string, string> = { confirmed: 'بانتظار جامع', accepted: 'قُبل', collected: 'تم الجمع', cancelled: 'ملغى' };
 
 // لوحة الجهة التي تجمع المخلفات: ترى العرض (مخلفات المزارع المقدّرة) والطلب (طلبات الجمع المؤكدة)
 export default function Operator() {
   const [farms, setFarms] = useState<any[] | null>(null);
   const [requests, setRequests] = useState<any[]>([]);
   const [failed, setFailed] = useState(false);
+  const [tick, setTick] = useState(0);
+  const isCollector = useAppStore((s) => s.auth?.user.role === 'collector');
 
   useEffect(() => {
     let alive = true;
@@ -29,9 +34,9 @@ export default function Operator() {
       }
     })();
     return () => { alive = false; };
-  }, []);
+  }, [tick]);
 
-  const confirmed = useMemo(() => requests.filter((r) => r.status === 'confirmed'), [requests]);
+  const confirmed = useMemo(() => requests.filter((r) => r.status !== 'cancelled'), [requests]);
 
   const byFarm = useMemo(() => {
     const m = new Map<string, number>();
@@ -74,24 +79,28 @@ export default function Operator() {
   return (
     <section style={{ display: 'flex', flexDirection: 'column', gap: 18 }}>
       <div>
-        <h1 style={{ fontWeight: 800, fontSize: 32, color: '#0B5D3B', margin: 0 }}>لوحة الجامع</h1>
+        <div className="page-title"><span className="badge solid"><Warehouse size={24} strokeWidth={1.9} /></span><h1>لوحة الجامع</h1></div>
         <div style={{ color: '#55615A', fontSize: 15, marginTop: 4 }}>
-          عرض الجهة التي تستلم السعف وتحوّله إلى فحم حيوي: أين المخلفات، وكم طُلب جمعه، وما المواعيد القادمة. (بيانات محاكاة)
+          عرض الجهة التي تستلم السعف وتحوّله إلى فحم حيوي: أين المخلفات، وكم طُلب جمعه، وما المواعيد القادمة. (المزارع الحقيقية معلّمة، والبقية محاكاة)
         </div>
       </div>
 
-      <div style={{ display: 'flex', flexWrap: 'wrap', gap: 14 }}>
-        <div style={{ flex: '1 1 200px', background: '#F8F1E2', borderRadius: 20, padding: '16px 20px' }}>
+      {isCollector
+        ? <CollectorTasks onChange={() => setTick((t) => t + 1)} />
+        : <div className="note">سجّل الدخول كجهة جمع من «حسابي» لقبول الطلبات وتسجيل الوزن الفعلي.</div>}
+
+      <div className="kpis">
+        <div className="kpi" style={{ background: '#F8F1E2' }}>
           <div style={{ color: '#0B5D3B', fontSize: 14, fontWeight: 700 }}>المخلفات السنوية المقدّرة</div>
-          <div style={{ fontWeight: 800, fontSize: 28 }}>{Math.round(totalWaste / 1000).toLocaleString()} طن</div>
+          <div className="kpi-v">{Math.round(totalWaste / 1000).toLocaleString('en-US')} طن</div>
         </div>
-        <div style={{ flex: '1 1 200px', background: '#E6F2EC', borderRadius: 20, padding: '16px 20px' }}>
+        <div className="kpi" style={{ background: '#E6F2EC' }}>
           <div style={{ color: '#0B5D3B', fontSize: 14, fontWeight: 700 }}>طلبات جمع مؤكدة</div>
-          <div style={{ fontWeight: 800, fontSize: 28 }}>{confirmed.length} طلب · {totalRequested.toLocaleString()} كجم</div>
+          <div className="kpi-v">{confirmed.length} طلب · {totalRequested.toLocaleString('en-US')} كجم</div>
         </div>
-        <div style={{ flex: '1 1 200px', background: '#EAF4EE', borderRadius: 20, padding: '16px 20px' }}>
+        <div className="kpi" style={{ background: '#EAF4EE' }}>
           <div style={{ color: '#0B5D3B', fontSize: 14, fontWeight: 700 }}>نسبة التغطية الحالية</div>
-          <div style={{ fontWeight: 800, fontSize: 28 }}>
+          <div className="kpi-v">
             {totalWaste ? ((totalRequested / totalWaste) * 100).toFixed(1) : '0'}%
           </div>
         </div>
@@ -115,9 +124,9 @@ export default function Operator() {
                 >
                   <Popup>
                     <b>{f.farm_id}</b> · {f.region}<br />
-                    النخيل: {f.palm_count.toLocaleString()}<br />
-                    المخلفات المقدّرة: {f.est_residue_kg_per_year.toLocaleString()} كجم/سنة<br />
-                    طلبات مؤكدة: {(byFarm.get(f.farm_id) || 0).toLocaleString()} كجم
+                    النخيل: {f.palm_count.toLocaleString('en-US')}<br />
+                    المخلفات المقدّرة: {f.est_residue_kg_per_year.toLocaleString('en-US')} كجم/سنة<br />
+                    طلبات مؤكدة: {(byFarm.get(f.farm_id) || 0).toLocaleString('en-US')} كجم
                   </Popup>
                 </CircleMarker>
               );
@@ -136,8 +145,8 @@ export default function Operator() {
                 <div style={{ display: 'flex', justifyContent: 'space-between', flexWrap: 'wrap', gap: 8, fontSize: 15 }}>
                   <b>{r.region}</b>
                   <span style={{ color: '#55615A' }}>
-                    {r.farms} مزرعة · {r.palms.toLocaleString()} نخلة · {Math.round(r.wasteKg / 1000).toLocaleString()} طن مقدّر ·
-                    مطلوب جمعه {r.requestedKg.toLocaleString()} كجم ({r.requests} طلب)
+                    {r.farms} مزرعة · {r.palms.toLocaleString('en-US')} نخلة · {Math.round(r.wasteKg / 1000).toLocaleString('en-US')} طن مقدّر ·
+                    مطلوب جمعه {r.requestedKg.toLocaleString('en-US')} كجم ({r.requests} طلب)
                   </span>
                 </div>
                 <div style={{ background: '#E5DCCB', borderRadius: 8, height: 10, marginTop: 6 }} aria-hidden="true">
@@ -174,7 +183,7 @@ export default function Operator() {
                     <td style={{ padding: 8 }}>{r.pickup_date}</td>
                     <td style={{ padding: 8 }}>{r.farm_id}</td>
                     <td style={{ padding: 8 }}>{r.region}</td>
-                    <td style={{ padding: 8 }}>{r.requested_quantity_kg.toLocaleString()}</td>
+                    <td style={{ padding: 8 }}>{r.requested_quantity_kg.toLocaleString('en-US')}</td>
                     <td style={{ padding: 8 }}>{STATUS_AR[r.status] ?? r.status}</td>
                   </tr>
                 ))}

@@ -62,7 +62,7 @@ class ImpactResult(BaseModel):
     answer_ar: str
     metrics: ImpactMetrics | None = None
     gaps: tuple[DataGap, ...] = ()
-    simulated: Literal[True] = True
+    simulated: bool = True
 
 
 class ImpactAgent:
@@ -103,16 +103,21 @@ class ImpactAgent:
                 # The calculation and its Arabic explanation remain available offline.
                 pass
         answer = (
-            f"تقرير محاكاة{scope}. {explanation}\n"
+            f"{'تقرير محاكاة' if metrics.simulated else 'تقرير يشمل بيانات حقيقية مُدخلة من المالكين'}{scope}. {explanation}\n"
             f"المزارع المسجلة: {metrics.registered_farms}، النخيل: {metrics.palm_trees}، "
             f"المخلفات السنوية المقدّرة: {metrics.estimated_annual_waste_kg} كجم.\n"
             f"كمية الطلبات المؤكدة: {metrics.confirmed_requested_quantity_kg} كجم. "
-            "هذه كمية طلبات في المحاكاة ولا تثبت استلاماً ميدانياً.\n"
-            f"الطلبات المؤكدة: {metrics.requests_by_status.confirmed}، "
-            f"الطلبات الملغاة: {metrics.requests_by_status.cancelled}."
+            + ("هذه كمية طلبات في المحاكاة ولا تثبت استلاماً ميدانياً.\n" if metrics.simulated else
+               f"الكمية المؤكدة بالوزن الفعلي عند الجمع (مزارع حقيقية فقط): {metrics.measured_collected_kg} كجم. "
+               "باقي الكمية طلبات لم تُوزن بعد أو من مزارع محاكاة.\n")
+            + f"طلبات بانتظار الجامع: {metrics.requests_by_status.confirmed}، "
+            f"مقبولة: {metrics.requests_by_status.accepted}، "
+            f"تم جمعها: {metrics.requests_by_status.collected}، "
+            f"ملغاة: {metrics.requests_by_status.cancelled}."
         )
         for name, counts in metrics.requests_by_region_and_status.items():
-            answer += f"\n{name}: {counts.confirmed} مؤكد، {counts.cancelled} ملغى."
+            answer += (f"\n{name}: {counts.confirmed} بانتظار جامع، {counts.accepted} مقبول، "
+                       f"{counts.collected} مجمّع، {counts.cancelled} ملغى.")
         gaps = tuple(DataGap(indicator=item, label_ar=_GAPS[item][0], missing_information=_GAPS[item][1])
                      for item in indicators)
         if gaps:

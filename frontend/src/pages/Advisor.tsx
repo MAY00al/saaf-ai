@@ -60,7 +60,10 @@ export default function Advisor({ setScreen }: { setScreen: (s: string) => void 
           role: 'bot', 
           text: botText, 
           sources: data.recommendation?.sources || [],
-          simulated: data.recommendation?.simulated_data 
+          simulated: data.recommendation?.simulated_data,
+          warnings: data.recommendation?.warnings || [],
+          levels: data.recommendation?.evidence_level || [],
+          abstained: data.status === 'insufficient_evidence',
         }
       ]);
     } catch (err: any) {
@@ -100,10 +103,29 @@ export default function Advisor({ setScreen }: { setScreen: (s: string) => void 
               }}>
                 {m.text}
                 
-                {/* عرض المصادر العلمية */}
+                {m.abstained && (
+                  <div style={{ marginTop: 10, fontSize: 13, color: '#55615A' }}>
+                    رفض مقصود: المرشد لا يجيب إلا بما تدعمه الأبحاث الموثقة، ولا يخمّن أرقاماً.
+                  </div>
+                )}
+                {m.warnings && m.warnings.length > 0 && (
+                  <div style={{ marginTop: 10, background: '#FFF4E0', border: '1px solid #E8C98A', borderRadius: 10, padding: '6px 12px', fontSize: 13 }}>
+                    <b>تنبيهات حسب بيانات مزرعتك:</b>
+                    <ul style={{ margin: '4px 0 0', paddingInlineStart: 18 }}>{m.warnings.map((w: string, k: number) => <li key={k}>{w}</li>)}</ul>
+                  </div>
+                )}
+                {/* عرض المصادر العلمية مع مستوى الدليل ورابط المصدر */}
                 {m.sources && m.sources.length > 0 && (
                   <div style={{ marginTop: 12, background: '#F8F1E2', border: '1px solid #E5DCCB', borderRadius: 10, padding: '6px 12px', fontSize: 13 }}>
-                    <b>المصادر:</b> {m.sources.map((s: any) => s.title || s.record_id).join('، ')}
+                    <b>مبنية على {m.sources.length} مصدر موثّق:</b>
+                    <ul style={{ margin: '4px 0 0', paddingInlineStart: 18 }}>
+                      {m.sources.map((src: any, k: number) => (
+                        <li key={k} style={{ overflowWrap: 'anywhere' }}>
+                          {src.url ? <a href={src.url} target="_blank" rel="noreferrer" style={{ color: '#0B5D3B' }}>{src.title || src.record_id}</a> : (src.title || src.record_id)}
+                          {src.evidence_level && <span className="badge" style={{ marginInlineStart: 6, fontSize: 11 }}>{src.evidence_level}</span>}
+                        </li>
+                      ))}
+                    </ul>
                   </div>
                 )}
               </div>
